@@ -1,0 +1,14 @@
+# Secrets & Credentials
+.env
+credentials.json
+.streamlit/credentials.toml
+
+# Python & Environment
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime Generated Data
+data/
+output/

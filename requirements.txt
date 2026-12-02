@@ -1,0 +1,10 @@
+streamlit
+pandas
+openpyxl
+pypdf
+python-docx
+pydantic
+python-dotenv
+google-genai
+gspread
+google-auth
