@@ -3,7 +3,10 @@ import os
 import re
 import stat
 import shutil
+import smtplib
+import mimetypes
 from datetime import datetime
+from email.message import EmailMessage
 from pathlib import Path
 from typing import List, Optional, Tuple, Dict, Any
 
@@ -13,12 +16,23 @@ import docx
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
-import smtplib
-import mimetypes
-from email.message import EmailMessage
-
 # Load environment variables from .env file
 load_dotenv()
+
+
+def get_secret(key: str, default: str = "") -> str:
+    """Reads a configuration key from environment variables (.env) or Streamlit Cloud Secrets."""
+    val = os.getenv(key)
+    if val:
+        return val
+    try:
+        import streamlit as st
+        if key in st.secrets:
+            return str(st.secrets[key])
+    except Exception:
+        pass
+    return default
+
 
 # Google Gemini API
 try:
@@ -50,15 +64,13 @@ SERVICE_ACCOUNT_FILE = Path("credentials.json")
 MAX_DATED_FOLDERS = 4
 DATE_FORMAT = "%d-%m-%Y"  # e.g., 21-11-2026
 
-# Gemini API Key: Loads from .env, falls back to default key or environment variable
-GEMINI_API_KEY = os.getenv(
-    "GEMINI_API_KEY","")        
-    
+# Gemini API Key: Loads from .env or Streamlit Cloud Secrets
+GEMINI_API_KEY = get_secret("GEMINI_API_KEY", "")
 
 # Google Sheets Configuration
-ENABLE_GOOGLE_SHEETS = os.getenv("ENABLE_GOOGLE_SHEETS", "true").lower() in ("true", "1", "yes")
+ENABLE_GOOGLE_SHEETS = get_secret("ENABLE_GOOGLE_SHEETS", "true").lower() in ("true", "1", "yes")
 GOOGLE_SHEET_NAME = "Client Photoshoot Data"
-GOOGLE_SHEET_URL = os.getenv(
+GOOGLE_SHEET_URL = get_secret(
     "GOOGLE_SHEET_URL",
     "https://docs.google.com/spreadsheets/d/1gJE9ADMkEjeteORAOxujh8spESl85w5uHG4RXRoe40Y/edit?gid=0#gid=0"
 )
@@ -102,7 +114,6 @@ def get_recent_logs(limit: int = 30) -> List[str]:
         return []
     try:
         lines = LOG_FILE_PATH.read_text(encoding="utf-8", errors="ignore").splitlines()
-        # Return last lines reversed (most recent first)
         return list(reversed(lines[-limit:]))
     except Exception:
         return []
@@ -256,11 +267,6 @@ def read_file_content(file_path: Path) -> str:
 def parse_folder_name_locally(raw_folder_name: str, date_folder_name: str) -> dict:
     """
     Fast regex token parser for client folder names.
-    Supports studio formats:
-      - MMO_Harsha_harsha123@gmail.com_1542369875
-      - 302_Ananya_9876543210_ananya@gmail.com_8500
-      - MMO Mukunda 7676959175 mukunda.bv01@gmail.com 6500
-      - 305 bob 9242282928 bob123@gmail.com 6500
     """
     tokens = [t.strip() for t in re.split(r"[_ \-]+", raw_folder_name) if t.strip()]
     mmo = "null"
@@ -270,20 +276,15 @@ def parse_folder_name_locally(raw_folder_name: str, date_folder_name: str) -> di
     package = "null"
 
     for idx, token in enumerate(tokens):
-        # Email detection
         if "@" in token and "." in token:
             emails.append(token)
-        # Phone number detection (10 to 12 digits, optional leading +)
         elif re.fullmatch(r"\+?\d{10,12}", token):
             phones.append(token)
-        # MMO / Studio ID detection at start of folder name
         elif idx == 0 and (token.upper().startswith("MMO") or token.isdigit()):
             mmo = token
-        # Package amount detection (3 to 6 digits, e.g. 5000, 8500, 15000)
         elif token.isdigit() and 500 <= int(token) <= 500000 and len(token) <= 6:
             package = token
         else:
-            # Alphabetic words contribute to client name
             if not token.isdigit():
                 name_parts.append(token)
 
@@ -311,8 +312,7 @@ def parse_document_text_heuristically(text: str) -> dict:
     when running offline without Gemini API.
     """
     data = {}
-    
-    # Newborn / Baby name extraction
+
     newborn_match = re.search(
         r"(?:baby(?:\s*name)?|newborn(?:\s*name)?|child(?:\s*name)?)\s*[:=\-]\s*([A-Za-z\s]+)",
         text,
@@ -323,7 +323,6 @@ def parse_document_text_heuristically(text: str) -> dict:
         if val and len(val) < 40:
             data["NEWBORN"] = val
 
-    # Shoot Date extraction
     date_match = re.search(
         r"(?:photoshoot\s*date|session\s*date|shoot\s*date|booking\s*date|date)\s*[:=\-]\s*(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})",
         text,
@@ -332,7 +331,6 @@ def parse_document_text_heuristically(text: str) -> dict:
     if date_match:
         data["DATE OF PHOTOSHOOT"] = date_match.group(1).replace("/", "-").replace(".", "-")
 
-    # Package extraction
     pkg_match = re.search(
         r"(?:package(?:\s*amount|\s*price|\s*taken)?|total\s*(?:fee|price|amount))\s*[:=\-]?\s*(?:₹|INR|Rs\.?)?\s*(\d{4,6})",
         text,
@@ -341,7 +339,6 @@ def parse_document_text_heuristically(text: str) -> dict:
     if pkg_match:
         data["PACKAGE_TAKEN"] = pkg_match.group(1)
 
-    # Unedited confirmation extraction
     conf_match = re.search(
         r"(?:unedited(?:\s*photos)?\s*sent|raw\s*photos?\s*(?:sent|delivered)|unedited\s*confirmation)\s*[:=\-]\s*(Yes|No|Pending)",
         text,
@@ -350,7 +347,6 @@ def parse_document_text_heuristically(text: str) -> dict:
     if conf_match:
         data["UNEDITED_SENT_CONFIRMATION"] = conf_match.group(1).capitalize()
 
-    # Alternate phone / email
     all_phones = re.findall(r"\b(?:\+91[- ]?)?[6-9]\d{9}\b", text)
     if len(all_phones) > 1:
         data["PHONE_NUM_2"] = all_phones[1]
@@ -389,19 +385,13 @@ def extract_client_folder_data(
     files_text: str = "",
 ) -> List[dict]:
     """
-    Hybrid extraction engine:
-    1. If no documents are attached: immediately returns fast local regex parser result.
-    2. If documents are attached: attempts structured extraction with Gemini AI:
-       - Tries gemini-3.8-flash
-       - Falls back to gemini-2.5-flash-lite
-       - Falls back to local regex + heuristic text parser if API fails or is offline.
+    Hybrid extraction engine (Local Regex -> Gemini AI + Pydantic -> Heuristic Fallback).
     """
-    # Fast path: If folder has no files inside, parse the folder name immediately offline
     if not files_text.strip():
         return [parse_folder_name_locally(raw_folder_name, date_folder_name)]
 
-    # If Gemini SDK or API key is not configured, use local + heuristic parser
-    if not GENAI_AVAILABLE or not GEMINI_API_KEY:
+    api_key = get_secret("GEMINI_API_KEY", "")
+    if not GENAI_AVAILABLE or not api_key:
         print("[AI Notice] Running local heuristic parser (GenAI not configured).")
         base = parse_folder_name_locally(raw_folder_name, date_folder_name)
         heuristics = parse_document_text_heuristically(files_text)
@@ -432,14 +422,13 @@ def extract_client_folder_data(
     client = None
     try:
         client = genai.Client(
-            api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=12000),  # 12s timeout
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=12000),
         )
     except Exception as e:
         print(f"[AI Error] Could not initialize Gemini client: {e}")
 
     if client:
-        # Cascade fallback: gemini-3.8-flash -> gemini-2.5-flash-lite
         for model_name in ["gemini-3.8-flash", "gemini-2.5-flash-lite"]:
             try:
                 response = client.models.generate_content(
@@ -469,7 +458,6 @@ def extract_client_folder_data(
                             "PACKAGE_TAKEN": str(rec.PACKAGE_TAKEN) if rec.PACKAGE_TAKEN else "null",
                             "UNEDITED_SENT_CONFIRMATION": rec.UNEDITED_SENT_CONFIRMATION or "null",
                         }
-                        # If AI missed folder name tokens, blend them in
                         local_seed = parse_folder_name_locally(raw_folder_name, date_folder_name)
                         for col in ["MMO", "PHONE_NUM_1", "EMAIL_ID_1", "PACKAGE_TAKEN"]:
                             if row[col] == "null" and local_seed.get(col) != "null":
@@ -480,7 +468,6 @@ def extract_client_folder_data(
             except Exception as e:
                 print(f"[AI Fallback] Model '{model_name}' failed ({e}). Trying next fallback...")
 
-    # Final Offline Fallback: Local Regex + Heuristic Document Parser
     print(f"[Fallback] Using local regex + heuristic parser for '{raw_folder_name}'")
     base = parse_folder_name_locally(raw_folder_name, date_folder_name)
     heuristics = parse_document_text_heuristically(files_text)
@@ -498,7 +485,6 @@ def normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     Standardizes empty/missing fields explicitly to 'null',
     enforces column order, and cleans data.
     """
-    # Harmonize legacy column variants if any
     rename_map = {
         "EMAIL_ADD_1": "EMAIL_ID_1",
         "EMAIL_ADD_2": "EMAIL_ID_2",
@@ -512,10 +498,8 @@ def normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
                 df[new_col] = df[new_col].replace("", pd.NA).fillna(df[old_col])
             df = df.drop(columns=[old_col])
 
-    # Reindex strictly to canonical 12 columns
     df = df.reindex(columns=COLUMNS, fill_value="null")
 
-    # Clean whitespace and convert empty/nan to "null"
     for col in COLUMNS:
         df[col] = df[col].astype(str).str.strip()
         df[col] = df[col].replace(["", "None", "nan", "NaN", "NULL", "<NA>"], "null")
@@ -525,10 +509,7 @@ def normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def get_client_dataframe() -> pd.DataFrame:
-    """
-    Loads the latest client photoshoot dataframe from disk.
-    Tries primary Excel, falls back to latest backup copy.
-    """
+    """Loads the latest client photoshoot dataframe from disk."""
     for path in [OUTPUT_FALLBACK_PATH, OUTPUT_EXCEL_PATH]:
         if path.exists():
             try:
@@ -553,7 +534,6 @@ def save_to_excel(records: List[dict]) -> pd.DataFrame:
     """
     Appends/updates records, removes duplicates based on (FOLDER_NAME, DATE OF PHOTOSHOOT),
     re-numbers SLNO cleanly (1, 2, 3...), and saves to output/extracted_clients.xlsx.
-    Resilient to Windows Excel file-locking by writing to backup if primary is open.
     """
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     existing_df = get_client_dataframe()
@@ -566,17 +546,13 @@ def save_to_excel(records: List[dict]) -> pd.DataFrame:
 
     combined_df = normalize_dataframe(combined_df)
 
-    # Remove duplicates: keeps latest version of folder for that date
     if not combined_df.empty:
         combined_df = combined_df.drop_duplicates(
             subset=["FOLDER_NAME", "DATE OF PHOTOSHOOT"],
             keep="last"
         ).reset_index(drop=True)
-
-        # Re-number SLNO sequentially (1, 2, 3...)
         combined_df["SLNO"] = [str(i) for i in range(1, len(combined_df) + 1)]
 
-    # Attempt saving to primary Excel path first, fallback to latest copy if locked
     saved_successfully = False
     for target_path in [OUTPUT_EXCEL_PATH, OUTPUT_FALLBACK_PATH]:
         try:
@@ -594,7 +570,6 @@ def save_to_excel(records: List[dict]) -> pd.DataFrame:
             )
 
     if not saved_successfully:
-        # Always write fallback copy
         try:
             combined_df.to_excel(OUTPUT_FALLBACK_PATH, index=False, na_rep="null")
         except Exception as e:
@@ -624,10 +599,7 @@ def get_google_credentials():
 
 
 def check_google_sheets_connection() -> Dict[str, Any]:
-    """
-    Tests whether Google Sheets integration is enabled, configured,
-    and currently reachable over the network.
-    """
+    """Tests whether Google Sheets integration is enabled, configured, and reachable."""
     creds = get_google_credentials()
     status = {
         "enabled": ENABLE_GOOGLE_SHEETS,
@@ -662,10 +634,7 @@ def check_google_sheets_connection() -> Dict[str, Any]:
 
 
 def sync_to_google_sheets(df_or_records: Any, overwrite: bool = True) -> Tuple[bool, str]:
-    """
-    Synchronizes records cleanly to the live Google Sheet without duplicate entries.
-    Overwrites the sheet with the deduplicated dataset.
-    """
+    """Synchronizes records cleanly to the live Google Sheet without duplicate entries."""
     if not ENABLE_GOOGLE_SHEETS:
         return False, "Google Sheets sync is disabled."
 
@@ -687,12 +656,10 @@ def sync_to_google_sheets(df_or_records: Any, overwrite: bool = True) -> Tuple[b
         gc = gspread.authorize(creds)
         sheet = gc.open_by_url(GOOGLE_SHEET_URL).sheet1
 
-        # Prepare header and data rows
         rows_to_upload = [COLUMNS]
         for _, row in df.iterrows():
             rows_to_upload.append([str(row[c]) for c in COLUMNS])
 
-        # Overwrite cleanly to eliminate duplicates
         sheet.clear()
         sheet.update(range_name="A1", values=rows_to_upload)
 
@@ -705,26 +672,17 @@ def sync_to_google_sheets(df_or_records: Any, overwrite: bool = True) -> Tuple[b
         log_activity(err_msg, level="WARNING")
         return False, err_msg
 
+
 # ==============================================================================
 # 7. INLINE TABLE EDIT UPDATE & MANUAL DATABASE MODIFICATION
 # ==============================================================================
 def update_from_dataframe(edited_df: pd.DataFrame) -> Tuple[bool, str]:
-    """
-    Handles user edits from the interactive web table:
-    1. Re-normalizes empty cells to 'null'.
-    2. Re-numbers SLNO sequentially (1, 2, 3...).
-    3. Saves to output/extracted_clients.xlsx (or backup).
-    4. Overwrites Google Sheet cleanly.
-    5. Appends an audit log entry.
-    """
+    """Handles user edits from the interactive web table."""
     try:
         normalized_df = normalize_dataframe(edited_df)
         normalized_df["SLNO"] = [str(i) for i in range(1, len(normalized_df) + 1)]
 
-        # Save to local Excel (or fallback if locked)
         save_to_excel(normalized_df.to_dict(orient="records"))
-
-        # Sync to cloud Google Sheet
         cloud_ok, cloud_msg = sync_to_google_sheets(normalized_df, overwrite=True)
 
         log_activity(
@@ -742,10 +700,7 @@ def update_from_dataframe(edited_df: pd.DataFrame) -> Tuple[bool, str]:
 # 8. MAIN EXTRACTION PIPELINE
 # ==============================================================================
 def run_pipeline(target_date_folder: Optional[Path] = None) -> Tuple[int, List[dict]]:
-    """
-    Scans the dated folder for client folders and documents,
-    runs the hybrid extraction engine, deduplicates, and synchronizes to Excel & Cloud.
-    """
+    """Scans the dated folder, extracts data, deduplicates, and syncs to Excel & Cloud."""
     log_activity("Pipeline run started.", level="PIPELINE")
     active_folder = target_date_folder or manage_dated_folders()
 
@@ -777,7 +732,6 @@ def run_pipeline(target_date_folder: Optional[Path] = None) -> Tuple[int, List[d
         )
         all_extracted.extend(records)
 
-    # Save to Excel & Sync to Google Sheets
     final_df = save_to_excel(all_extracted)
     sync_to_google_sheets(final_df, overwrite=True)
 
@@ -789,15 +743,12 @@ def run_pipeline(target_date_folder: Optional[Path] = None) -> Tuple[int, List[d
 
 
 # ==============================================================================
-# 9. SAMPLE CLIENT PACK GENERATOR (For instant testing & demo verification)
+# 9. SAMPLE CLIENT PACK GENERATOR
 # ==============================================================================
 def create_sample_client_pack(target_folder: Optional[Path] = None):
-    """
-    Creates realistic sample client folders and documents (PDF, DOCX, XLSX, TXT)
-    for newborn, maternity, and baby milestone shoots.
-    """
+    """Creates realistic sample client folders and documents for testing & demo."""
     folder = target_folder or manage_dated_folders()
-    
+
     samples = [
         {
             "name": "MMO_Harsha_harsha123@gmail.com_1542369875",
@@ -839,20 +790,16 @@ def create_sample_client_pack(target_folder: Optional[Path] = None):
     return count
 
 
-if __name__ == "__main__":
-    manage_dated_folders()
-    run_pipeline()
-    
-import smtplib
-from email.message import EmailMessage
-
+# ==============================================================================
+# 10. DIRECT SMTP CLIENT EMAIL DISPATCH
+# ==============================================================================
 def send_client_email(record: dict, attachment_path: Path = None) -> tuple[bool, str]:
-    sender_email = os.getenv("STUDIO_EMAIL", "").strip()
-    app_password = os.getenv("STUDIO_APP_PASSWORD", "").strip()
+    sender_email = get_secret("STUDIO_EMAIL", "").strip()
+    app_password = get_secret("STUDIO_APP_PASSWORD", "").strip()
     recipient = str(record.get("EMAIL_ID_1", "")).strip()
 
     if not sender_email or not app_password:
-        return False, "Missing STUDIO_EMAIL or STUDIO_APP_PASSWORD in .env"
+        return False, "Missing STUDIO_EMAIL or STUDIO_APP_PASSWORD in .env or Streamlit Secrets."
     if not recipient or recipient.lower() in ("null", "none", "nan"):
         return False, f"No valid email address found for client '{record.get('NAME', 'Unknown')}'."
 
@@ -894,12 +841,13 @@ def send_client_email(record: dict, attachment_path: Path = None) -> tuple[bool,
         log_activity(f"Email failed for {recipient}: {e}", level="ERROR")
         return False, str(e)
 
+
 def send_direct_email(recipient: str, subject: str, body: str, attachments: list = None) -> tuple[bool, str]:
-    sender_email = os.getenv("STUDIO_EMAIL", "").strip()
-    app_password = os.getenv("STUDIO_APP_PASSWORD", "").strip()
+    sender_email = get_secret("STUDIO_EMAIL", "").strip()
+    app_password = get_secret("STUDIO_APP_PASSWORD", "").strip()
 
     if not sender_email or not app_password:
-        return False, "Missing STUDIO_EMAIL or STUDIO_APP_PASSWORD in your .env file."
+        return False, "Missing STUDIO_EMAIL or STUDIO_APP_PASSWORD in .env or Streamlit Secrets."
 
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -942,3 +890,8 @@ def send_direct_email(recipient: str, subject: str, body: str, attachments: list
         except Exception as e2:
             log_activity(f"Direct email failed to {recipient}: {e1} | {e2}", level="ERROR")
             return False, f"SMTP Error: {e1}"
+
+
+if __name__ == "__main__":
+    manage_dated_folders()
+    run_pipeline()
