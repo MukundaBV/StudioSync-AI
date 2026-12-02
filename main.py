@@ -606,15 +606,33 @@ def save_to_excel(records: List[dict]) -> pd.DataFrame:
 # ==============================================================================
 # 6. GOOGLE SHEETS CLOUD SYNCHRONIZATION
 # ==============================================================================
+def get_google_credentials():
+    """Loads Google Service Account credentials from local JSON or Streamlit Secrets."""
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    if SERVICE_ACCOUNT_FILE.exists():
+        return Credentials.from_service_account_file(str(SERVICE_ACCOUNT_FILE), scopes=scopes)
+    try:
+        import streamlit as st
+        if "gcp_service_account" in st.secrets:
+            return Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=scopes)
+    except Exception:
+        pass
+    return None
+
+
 def check_google_sheets_connection() -> Dict[str, Any]:
     """
     Tests whether Google Sheets integration is enabled, configured,
     and currently reachable over the network.
     """
+    creds = get_google_credentials()
     status = {
         "enabled": ENABLE_GOOGLE_SHEETS,
         "active": False,
-        "credentials_exist": SERVICE_ACCOUNT_FILE.exists(),
+        "credentials_exist": creds is not None,
         "url": GOOGLE_SHEET_URL,
         "message": "Google Sheets is disabled in configuration."
     }
@@ -622,8 +640,8 @@ def check_google_sheets_connection() -> Dict[str, Any]:
     if not ENABLE_GOOGLE_SHEETS:
         return status
 
-    if not status["credentials_exist"]:
-        status["message"] = f"Missing service account file: '{SERVICE_ACCOUNT_FILE.name}'."
+    if not creds:
+        status["message"] = f"Missing credentials: '{SERVICE_ACCOUNT_FILE.name}' or Streamlit Secrets."
         return status
 
     if not GSPREAD_AVAILABLE:
@@ -631,11 +649,6 @@ def check_google_sheets_connection() -> Dict[str, Any]:
         return status
 
     try:
-        scopes = [
-            "https://www.googleapis.com/auth/spreadsheets",
-            "https://www.googleapis.com/auth/drive",
-        ]
-        creds = Credentials.from_service_account_file(str(SERVICE_ACCOUNT_FILE), scopes=scopes)
         gc = gspread.authorize(creds)
         sheet = gc.open_by_url(GOOGLE_SHEET_URL).sheet1
         title = sheet.title
@@ -656,8 +669,9 @@ def sync_to_google_sheets(df_or_records: Any, overwrite: bool = True) -> Tuple[b
     if not ENABLE_GOOGLE_SHEETS:
         return False, "Google Sheets sync is disabled."
 
-    if not SERVICE_ACCOUNT_FILE.exists():
-        return False, f"Credentials file '{SERVICE_ACCOUNT_FILE}' not found."
+    creds = get_google_credentials()
+    if not creds:
+        return False, f"Credentials '{SERVICE_ACCOUNT_FILE}' or Streamlit Secrets not found."
 
     if not GSPREAD_AVAILABLE:
         return False, "gspread library not available."
@@ -670,11 +684,6 @@ def sync_to_google_sheets(df_or_records: Any, overwrite: bool = True) -> Tuple[b
 
         df = normalize_dataframe(df)
 
-        scopes = [
-            "https://www.googleapis.com/auth/spreadsheets",
-            "https://www.googleapis.com/auth/drive",
-        ]
-        creds = Credentials.from_service_account_file(str(SERVICE_ACCOUNT_FILE), scopes=scopes)
         gc = gspread.authorize(creds)
         sheet = gc.open_by_url(GOOGLE_SHEET_URL).sheet1
 
@@ -695,7 +704,6 @@ def sync_to_google_sheets(df_or_records: Any, overwrite: bool = True) -> Tuple[b
         err_msg = f"Google Sheets sync failed: {type(e).__name__} ({e})"
         log_activity(err_msg, level="WARNING")
         return False, err_msg
-
 
 # ==============================================================================
 # 7. INLINE TABLE EDIT UPDATE & MANUAL DATABASE MODIFICATION
